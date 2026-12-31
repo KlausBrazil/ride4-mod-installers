@@ -50,6 +50,14 @@ namespace Ride4Nmax
         }
     }
 
+    // Como passar o .pak da Zontes de "so Zontes" para "Zontes + NMAX", ou de volta. As listas novas saem das que ja estao nele.
+    class Ajuste
+    {
+        public int Tam, TamNovo, TamListas, TamOps, TamLit;
+        public byte[] Indice, ShaNovo, Ops, Lit;
+        public int[][] Trechos, Ordem;      // {pos, n} das listas velhas; {0 = do .pak velho ou 1 = das listas novas, pos, n}
+    }
+
     class Pacote
     {
         public string Versao, Nome, Telegram, Arte, Pak, Marca, ChaveSave;
@@ -58,18 +66,15 @@ namespace Ride4Nmax
         public HashSet<string> Trocados = new HashSet<string>();   // arquivos do jogo que o mod substitui (listas e textos)
         public int Tam, TamOps;
         public byte[] ShaPak, ShaIndice, Ops;
+        public string MarcaZontes;
+        public Ajuste Entra, Sai;       // o que muda no .pak da Zontes quando a NMAX entra e quando ela sai
         byte[] b;
         int p;
 
         public static Pacote Ler()
         {
             var pc = new Pacote();
-            using (var rec = Assembly.GetExecutingAssembly().GetManifestResourceStream("pacote.bin"))
-            using (var ms = new MemoryStream())
-            {
-                rec.CopyTo(ms);
-                pc.b = ms.ToArray();
-            }
+            pc.b = Recurso("pacote.bin");
             if (Encoding.ASCII.GetString(pc.b, 0, 6) != "R4NMX1") throw new InvalidDataException("pacote");
             pc.p = 6;
             pc.Versao = pc.Texto(); pc.Nome = pc.Texto(); pc.Telegram = pc.Texto(); pc.Arte = pc.Texto();
@@ -87,8 +92,46 @@ namespace Ride4Nmax
             pc.ShaIndice = pc.Bytes(20);
             pc.TamOps = pc.Varint();
             pc.Ops = pc.Bytes(pc.Varint());
+            pc.b = Recurso("zontes.bin");
+            if (Encoding.ASCII.GetString(pc.b, 0, 6) != "R4NZ01") throw new InvalidDataException("zontes");
+            pc.p = 6;
+            pc.MarcaZontes = pc.Texto();
+            pc.Entra = pc.LerAjuste();
+            pc.Sai = pc.LerAjuste();
             pc.b = null;
             return pc;
+        }
+
+        static byte[] Recurso(string nome)
+        {
+            using (var rec = Assembly.GetExecutingAssembly().GetManifestResourceStream(nome))
+            using (var ms = new MemoryStream())
+            {
+                rec.CopyTo(ms);
+                return ms.ToArray();
+            }
+        }
+
+        Ajuste LerAjuste()
+        {
+            var a = new Ajuste { Tam = Varint(), Indice = Bytes(20), TamNovo = Varint(), ShaNovo = Bytes(32), Trechos = Grupos(2), TamListas = Varint() };
+            a.TamOps = Varint();
+            a.Ops = Bytes(Varint());
+            a.TamLit = Varint();
+            a.Lit = Bytes(Varint());
+            a.Ordem = Grupos(3);
+            return a;
+        }
+
+        int[][] Grupos(int n)
+        {
+            var r = new int[Varint()][];
+            for (int i = 0; i < r.Length; i++)
+            {
+                r[i] = new int[n];
+                for (int k = 0; k < n; k++) r[i][k] = Varint();
+            }
+            return r;
         }
 
         int Varint() { return Motor.Varint(b, ref p); }
@@ -405,10 +448,15 @@ namespace Ride4Nmax
         public ErroGaragem(string m) : base(m) { }
     }
 
-    enum Estado { NaoEncontrado, Pronto, Instalado, OutraVersaoDoMod, ArquivoDeOutro, JogoMudou, VersaoDiferente }
+    enum Estado { NaoEncontrado, Pronto, Instalado, FaltaZontes, OutraVersaoDoMod, ArquivoDeOutro, JogoMudou, VersaoDiferente }
+
+    // o que ha do mod da Zontes 350E na pasta: sozinha, com as listas das duas motos ou uma versao que este instalador nao conhece
+    enum Zontes { Nao, So, ComNmax, OutraVersao }
 
     class Analise
     {
+        public Zontes Zontes;
+        public string ArqZontes;
         public Estado Estado;
         public string Detalhe;
         public string OutroMod;     // .pak de terceiros que mexe nos mesmos arquivos
@@ -572,16 +620,30 @@ namespace Ride4Nmax
             catch (Exception ex) { if (Ilegivel(ex)) return null; throw; }
         }
 
-        static string OutroMod(string pasta, Pacote pac)
+        // passa pelos .pak que nao sao do jogo nem deste mod: acha a Zontes e avisa de quem mexe nas mesmas listas
+        static void OlharOutros(string pasta, Pacote pac, Analise a)
         {
+            var quero = new HashSet<string>(pac.Trocados) { pac.MarcaZontes };
             foreach (var arq in Directory.GetFiles(Path.Combine(pasta, Paks), "*.pak"))
             {
                 var nome = Path.GetFileName(arq);
                 if (nome.StartsWith("pakchunk", StringComparison.OrdinalIgnoreCase) || nome.Equals(pac.Pak, StringComparison.OrdinalIgnoreCase)) continue;
-                try { using (var pak = new PakDoJogo(arq, pac.Trocados)) if (pak.Achados > 0) return nome; }
+                try
+                {
+                    using (var pak = new PakDoJogo(arq, quero))
+                    {
+                        if (pak.Sha(pac.MarcaZontes) != null)
+                        {
+                            long tam = new FileInfo(arq).Length;
+                            a.ArqZontes = arq;
+                            a.Zontes = Igual(pak.ShaIndice, pac.Entra.Indice) && tam == pac.Entra.Tam ? Zontes.So
+                                : Igual(pak.ShaIndice, pac.Sai.Indice) && tam == pac.Sai.Tam ? Zontes.ComNmax : Zontes.OutraVersao;
+                        }
+                        else if (pak.Achados > 0) a.OutroMod = a.OutroMod ?? nome;
+                    }
+                }
                 catch (Exception ex) { if (!Ilegivel(ex) && !(ex is IOException) && !(ex is UnauthorizedAccessException)) throw; }
             }
-            return null;
         }
 
         public static Analise Analisar(string pasta, Pacote pac)
@@ -589,14 +651,15 @@ namespace Ride4Nmax
             var a = new Analise();
             if (!JogoValido(pasta)) { a.Estado = Estado.NaoEncontrado; return a; }
             a.Detalhe = Diferente(pasta, pac);
-            a.OutroMod = OutroMod(pasta, pac);
+            OlharOutros(pasta, pac, a);
             var arq = ArqMod(pasta, pac);
             bool tem = File.Exists(arq);
             var ind = tem ? IndiceDoMod(arq, pac) : null;
             if (tem && ind == null) a.Estado = Estado.ArquivoDeOutro;
             else if (a.Detalhe != null) a.Estado = tem ? Estado.JogoMudou : Estado.VersaoDiferente;
             else if (!tem) a.Estado = Estado.Pronto;
-            else a.Estado = Igual(ind, pac.ShaIndice) && new FileInfo(arq).Length == pac.Tam ? Estado.Instalado : Estado.OutraVersaoDoMod;
+            else if (!Igual(ind, pac.ShaIndice) || new FileInfo(arq).Length != pac.Tam) a.Estado = Estado.OutraVersaoDoMod;
+            else a.Estado = a.Zontes == Zontes.So ? Estado.FaltaZontes : Estado.Instalado;
             return a;
         }
 
@@ -637,9 +700,15 @@ namespace Ride4Nmax
             if (!JogoValido(pasta)) throw new ErroMod("O RIDE 4 não está nessa pasta.");
             var arq = ArqMod(pasta, pac);
             if (File.Exists(arq) && IndiceDoMod(arq, pac) == null) throw new ErroMod(AvisoDeOutro);
-            long livre = new DriveInfo(Path.GetPathRoot(Path.GetFullPath(pasta))).AvailableFreeSpace;
-            if (livre < pac.Tam + 50000000L)
-                throw new ErroMod("Falta espaço no disco do jogo. O mod precisa de " + (pac.Tam / 1000000 + 50) + " MB livres.");
+            var antes = Analisar(pasta, pac);
+            if (antes.Estado == Estado.FaltaZontes)     // a NMAX ja esta certa: falta so a lista da Zontes
+            {
+                AcertarZontes(antes.ArqZontes, pac.Entra, v => prog(v, "Acertando a lista de motos com a Zontes"));
+                prog(1, "Pronto!");
+                return;
+            }
+            bool comZontes = antes.Zontes == Zontes.So;
+            Espaco(pasta, (long)pac.Tam + (comZontes ? pac.Entra.TamNovo : 0));
 
             prog(0.02, "Lendo os arquivos do jogo");
             var partes = new byte[pac.Fontes.Count][];
@@ -697,7 +766,96 @@ namespace Ride4Nmax
             }
             finally { Limpar(tmp); }
             Limpar(velho);
+            if (comZontes)
+            {
+                try { AcertarZontes(antes.ArqZontes, pac.Entra, v => prog(0.95 + 0.05 * v, "Acertando a lista de motos com a Zontes")); }
+                catch (IOException ex) { throw new ErroMod("A NMAX foi instalada, mas não consegui acertar a lista da Zontes: " + ex.Message); }
+            }
             prog(1, "Pronto!");
+        }
+
+        static void Espaco(string pasta, long quanto)
+        {
+            long livre = new DriveInfo(Path.GetPathRoot(Path.GetFullPath(pasta))).AvailableFreeSpace;
+            if (livre < quanto + 50000000L)
+                throw new ErroMod("Falta espaço no disco do jogo. O mod precisa de " + (quanto / 1000000 + 50) + " MB livres.");
+        }
+
+        // As duas motos trocam as mesmas listas do jogo, e vale a da Zontes, que carrega por ultimo. Aqui a lista dela
+        // passa a ter a NMAX (ou deixa de ter). O resultado e igual, byte por byte, ao que o instalador da Zontes gera.
+        static void AcertarZontes(string arq, Ajuste j, Action<double> prog)
+        {
+            Espaco(Path.GetDirectoryName(arq), j.TamNovo);
+            string tmp = arq + ".tmp", velho = arq + ".antigo";
+            try
+            {
+                try
+                {
+                    using (var f = new FileStream(arq, FileMode.Open, FileAccess.Read, FileShare.Read))
+                    using (var g = new FileStream(tmp, FileMode.Create, FileAccess.Write))
+                    {
+                        var listas = MontarListas(f, j);
+                        var b = new byte[8 << 20];
+                        long feito = 0;
+                        foreach (var x in j.Ordem)
+                        {
+                            if (x[0] == 1) { g.Write(listas, x[1], x[2]); feito += x[2]; continue; }
+                            f.Seek(x[1], SeekOrigin.Begin);
+                            for (int falta = x[2]; falta > 0; )
+                            {
+                                int n = f.Read(b, 0, Math.Min(b.Length, falta));
+                                if (n <= 0) throw new EndOfStreamException();
+                                g.Write(b, 0, n);
+                                falta -= n; feito += n;
+                                prog(0.7 * feito / j.TamNovo);
+                            }
+                        }
+                    }
+                    prog(0.72);
+                    using (var g = File.OpenRead(tmp)) using (var h = SHA256.Create())
+                        if (!Igual(h.ComputeHash(g), j.ShaNovo)) throw new InvalidDataException("hash");
+                }
+                catch (Exception ex)
+                {
+                    if (!Ilegivel(ex) && !(ex is IndexOutOfRangeException)) throw;
+                    throw new ErroMod("O arquivo da Zontes está com defeito. Abra o instalador da Zontes, clique em Reinstalar e depois abra este de novo.");
+                }
+                if (File.Exists(velho)) File.Delete(velho);
+                File.Move(arq, velho);
+                try { File.Move(tmp, arq); }
+                catch { File.Move(velho, arq); throw; }
+            }
+            finally { Limpar(tmp); }
+            Limpar(velho);
+            prog(1);
+        }
+
+        static byte[] MontarListas(FileStream f, Ajuste j)
+        {
+            var a = new byte[j.Trechos.Sum(x => x[1])];
+            int n = 0, k = 0, l = 0;
+            foreach (var x in j.Trechos)
+            {
+                f.Seek(x[0], SeekOrigin.Begin);
+                for (int falta = x[1]; falta > 0; )
+                {
+                    int q = f.Read(a, n, falta);
+                    if (q <= 0) throw new EndOfStreamException();
+                    n += q; falta -= q;
+                }
+            }
+            byte[] ops = Lzma.Soltar(j.Ops, j.TamOps), lit = Lzma.Soltar(j.Lit, j.TamLit), o = new byte[j.TamListas];
+            n = 0;
+            while (k < ops.Length)
+            {
+                byte tag = ops[k++];
+                int pos = tag == 0 ? l : Varint(ops, ref k), t = Varint(ops, ref k);
+                Buffer.BlockCopy(tag == 0 ? lit : tag == 1 ? a : o, pos, o, n, t);
+                if (tag == 0) l += t;
+                n += t;
+            }
+            if (n != o.Length) throw new InvalidDataException("tamanho");
+            return o;
         }
 
         // sobra que nao atrapalha o jogo (ele so le .pak): se nao der para apagar agora, sai na proxima vez
@@ -754,7 +912,10 @@ namespace Ride4Nmax
             prog(0.3, "Olhando o seu save");
             if (!mesmoAssim && SaveComAMoto(pac) != null)
                 throw new ErroGaragem("A NMAX ainda está na sua garagem. Venda a moto no jogo, saia dele e desinstale. Sem o mod, o save com a moto pode não abrir direito.");
-            prog(0.6, "Removendo o mod");
+            // primeiro a lista da Zontes: ela nao pode ficar com uma moto que ja saiu do jogo
+            var a = Analisar(pasta, pac);
+            if (a.Zontes == Zontes.ComNmax) AcertarZontes(a.ArqZontes, pac.Sai, v => prog(0.35 + 0.5 * v, "Acertando a lista de motos com a Zontes"));
+            prog(0.9, "Removendo o mod");
             File.Delete(arq);
             Limpar(arq + ".antigo");
             Limpar(arq + ".tmp");
@@ -1717,6 +1878,12 @@ namespace Ride4Nmax
                     Conflito(ComoLigar);
                     secundario = true;
                     break;
+                case Estado.FaltaZontes:
+                    Principal("&ATUALIZAR O MOD", reinstalar);
+                    Status(Tema.Aviso, "A NMAX está instalada, mas ainda não aparece no jogo junto com a Zontes. Clique em Atualizar para as duas aparecerem.", false);
+                    Conflito("");
+                    secundario = true;
+                    break;
                 case Estado.OutraVersaoDoMod:
                     Principal("&ATUALIZAR O MOD", reinstalar);
                     Status(Tema.Aviso, "Há outra versão deste mod instalada. Clique em Atualizar para trocar por esta.", false);
@@ -1747,8 +1914,17 @@ namespace Ride4Nmax
         // dois mods que trocam a mesma lista do jogo nao funcionam juntos: avisa, mas deixa a pessoa decidir
         void Conflito(string texto)
         {
-            if (analise.OutroMod == null) Passo(texto, Tema.Suave);
+            var z = AvisoZontes();
+            if (analise.OutroMod == null) Passo(z ?? texto, z == null ? Tema.Suave : Tema.Aviso);
             else Passo("Outro mod mexe nos mesmos arquivos do jogo: " + analise.OutroMod + ". Os dois juntos podem não funcionar.", Tema.Aviso);
+        }
+
+        string AvisoZontes()
+        {
+            bool tem = analise.Estado == Estado.Instalado;
+            if (analise.Zontes == Zontes.OutraVersao) return "A Zontes é de outra versão. Antes de jogar, abra o instalador dela e, se ele pedir, clique em Atualizar.";
+            if (analise.Zontes == Zontes.ComNmax && !tem) return "A lista da Zontes ainda conta com a NMAX. Instale a NMAX ou, antes de jogar, abra o instalador da Zontes e clique em Atualizar.";
+            return null;
         }
 
         void Reverificar()
@@ -1843,11 +2019,14 @@ namespace Ride4Nmax
                 Mostrar(barra, false);
                 Status(Tema.Erro, erro, true);
                 Passo(detalhe != null ? CaminhoSteam + " (arquivo: " + detalhe + ")"
+                    : analise.Estado == Estado.FaltaZontes ? "A NMAX já está no lugar. Clique em Atualizar para tentar de novo."
                     : instalar ? "A instalação não foi concluída e o jogo não foi alterado." : "A desinstalação não foi concluída.", Tema.Suave);
                 return;
             }
             barra.Valor = 1;
-            Passo(instalar ? "Mod instalado com sucesso! " + ComoLigar : "Mod removido. O jogo voltou ao original.", Tema.Ok);
+            var z = AvisoZontes();
+            if (z != null) Passo((instalar ? "Mod instalado. " : "Mod removido. ") + z, Tema.Aviso);
+            else Passo(instalar ? "Mod instalado com sucesso! " + ComoLigar : analise.ArqZontes != null ? "Mod removido. A Zontes continua no jogo." : "Mod removido. O jogo voltou ao original.", Tema.Ok);
             bInstalar.Focus();
         }
 
@@ -2013,7 +2192,7 @@ namespace Ride4Nmax
                     if (args[1] == "instalar") Motor.Instalar(args[2], pac, delegate (double v, string t) { });
                     else if (args[1] == "desinstalar" || args[1] == "tirar") Motor.Desinstalar(args[2], pac, args[1] == "tirar", delegate (double v, string t) { });
                     var a = Motor.Analisar(args[2], pac);
-                    log = a.Estado + (a.Detalhe != null ? " " + a.Detalhe : "") + (a.OutroMod != null ? " conflito=" + a.OutroMod : "");
+                    log = a.Estado + (a.Detalhe != null ? " " + a.Detalhe : "") + (a.OutroMod != null ? " conflito=" + a.OutroMod : "") + (a.Zontes != Zontes.Nao ? " zontes=" + a.Zontes : "");
                 }
                 catch (Exception ex) { log = "ERRO " + ex.GetType().Name + ": " + ex.Message; codigo = 1; }
                 File.WriteAllText(args[3], log, Encoding.UTF8);
